@@ -77,7 +77,7 @@ def search_scenes(name_period: str, date_start: str, date_end: str):
 
 def parsed_id_sentinel1(scene_id: str) -> dict:
     """Decodes basic metadata directly from the Sentinel-1 file name"""
-    pieces = scene_id.split("-")
+    pieces = scene_id.split("_")
     data = {}
     if len(pieces) >= 5:
         polarisation_code = pieces[3]
@@ -114,7 +114,7 @@ def item_to_dick(item, period: str) -> dict:
         "sat:relative_orbit"
     )
 
-    product_type = props.get("productType") or props.get("s1:product_type"),
+    product_type = props.get("productType") or props.get("s1:product_type")
 
     orbit_state = (
             props.get("orbitDirection")
@@ -203,9 +203,9 @@ else:
 
 summary_columns = [
     "period",
-    "observation_date",
+    "date_of_observation",
     "relative_orbit",
-    "orbit_direction",
+    "orbit_state",
     "polarization",
     "id",
     ]
