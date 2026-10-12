@@ -11,13 +11,13 @@ from urllib3.util.retry import Retry
 # ==================
 
 # (min_lon, min_lat, max_lon, max_lat)
-BBOX = (19.80, 50.00, 20.20, 50.30) # <- fragment of south Poland
+BBOX = (14.7, 49.7, 17.8, 51.3) # <- fragment of south Poland
 
 BEFORE_START = "2024-05-01"
 BEFORE_END = "2024-05-31"
 
-DURING_START = "2024-06-01"
-DURING_END = "2024-06-15"
+DURING_START = "2024-09-13"
+DURING_END = "2024-09-22"
 
 COLLECTION = "sentinel-1-grd"
 MAX_ITEMS = 100
