@@ -1,0 +1,468 @@
+"""
+Potential flood screening with Sentinel-1 SAR GRD and Google Earth Engine.
+
+Main workflow:
+- build pre-event and event-period median composites;
+- detect pixels with a backscatter decrease in the selected polarization(s);
+- apply a terrain-slope mask and optional connected-pixel filter;
+- export rasters for later optical validation.
+
+Vectorization is intentionally disabled in the main workflow because it can be
+slow or fail on the Earth Engine server. The raster mask is the primary result.
+"""
+
+from datetime import date, timedelta
+from pathlib import Path
+import time
+import webbrowser
+
+import ee
+import geemap
+
+# ===============
+# 1. User Setting
+# ===============
+
+# (min_lon, min_lat, max_lon, max_lat) — small area in Kłodzko.
+BBOX = (16.64, 50.41, 16.66, 50.44)
+
+REFERENCE_START = "2024-05-01"
+REFERENCE_END_EXCLUSIVE = "2024-05-12"
+
+FLOOD_START = "2024-09-12"
+FLOOD_END_INCLUSIVE = "2024-09-23"
+FLOOD_END_EXCLUSIVE = (
+    date.fromisoformat(FLOOD_END_INCLUSIVE) + timedelta(days=1)
+).isoformat()
+
+PROJECT_ID = "poland-flood-2024"
+DRIVE_FOLDER = "GEE_flood_analysis"
+
+POLARIZATIONS = ["VV", "VH"]  # "VV", "VH", or ["VV", "VH"]
+ORBIT_PASS = "DESCENDING"
+RELATIVE_ORBIT = None  # None disables this filter; otherwise 1–175.
+
+CHANGE_THRESHOLD_DB = -2.0
+MAX_SLOPE_DEGREES = 5.0
+MIN_CONNECTED_PIXELS = 9  # Set to None to disable.
+SCALE_METERS = 10
+
+# Avoid expensive operations by default.
+MAKE_HTML_MAP = True
+EXPORT_POLARIZATION_COMPOSITES = True
+EXPORT_CHANGE_RASTER = True
+EXPORT_VECTOR_POLYGONS = False  # Optional; may be slow on the EE server.
+CALCULATE_TOTAL_AREA = False    # Optional server-side statistic.
+
+# Export task polling. The tasks are already running in EE; this only monitors them.
+POLL_TASKS = True
+POLL_INTERVAL_SECONDS = 30
+MAX_POLL_MINUTES = 180
+
+# ===================================================
+# 2. VALIDATE SETTINGS AND INITIALIZE EARTH ENGINE
+# ===================================================
+
+if isinstance(POLARIZATIONS, str):
+    polarizations = [POLARIZATIONS]
+else:
+    polarizations = list(POLARIZATIONS)
+
+if not polarizations or any(p not in ("VV", "VH") for p in polarizations):
+    raise ValueError("POLARIZATIONS must be 'VV', 'VH', or a list containing them.")
+if len(set(polarizations)) != len(polarizations):
+    raise ValueError("POLARIZATIONS must not contain duplicates.")
+if ORBIT_PASS not in ("ASCENDING", "DESCENDING"):
+    raise ValueError("ORBIT_PASS must be 'ASCENDING' or 'DESCENDING'.")
+if not (-90 <= BBOX[1] < BBOX[3] <= 90 and -180 <= BBOX[0] < BBOX[2] <= 180):
+    raise ValueError("BBOX must be (min_lon, min_lat, max_lon, max_lat).")
+if CHANGE_THRESHOLD_DB >= 0:
+    raise ValueError("CHANGE_THRESHOLD_DB should be negative for a backscatter-drop test.")
+if SCALE_METERS <= 0:
+    raise ValueError("SCALE_METERS must be greater than zero.")
+
+print("Initializing Google Earth Engine...", flush=True)
+ee.Initialize(project=PROJECT_ID)
+aoi = ee.Geometry.Rectangle(BBOX, geodesic=False)
+
+
+# # ==========================
+# 3. GEOMETRY AND COLLECTIONS
+# # ==========================
+
+if isinstance(POLARIZATIONS, str):
+    polarizations = [POLARIZATIONS]
+else:
+    polarizations = POLARIZATIONS
+
+if not polarizations or any(p not in ('VV', 'VH') for p in polarizations):
+    raise ValueError("POLARIZATIONS must be 'VV', 'VH' or ['VV', 'VH'].")
+
+if ORBIT_PASS not in ('ASCENDING', 'DESCENDING'):
+    raise ValueError("ORBIT_PASS must be 'ASCENDING' or 'DESCENDING'.")
+
+def build_collection(start_date, end_date_exclusive):
+    """Creates a collection with uniform area, time, and geometry filters."""
+    collection = (
+        ee.ImageCollection('COPERNICUS/S1_GRD')
+        .filterBounds(aoi)
+        .filterDate(start_date, end_date_exclusive)
+        .filter(ee.Filter.eq('instrumentMode', 'IW'))
+        .filter(ee.Filter.eq('orbitProperties_pass', ORBIT_PASS))
+    )
+
+    # Any required polarization must be present in the image.
+    for pol in polarizations:
+        collection = collection.filter(
+            ee.Filter.listContains('transmitterReceiverPolarisation', pol)
+        )
+
+    if RELATIVE_ORBIT is not None:
+        collection = collection.filter(
+            ee.Filter.eq('relativeOrbitNumber_start', RELATIVE_ORBIT)
+        )
+
+    return collection.select(polarizations)
+
+reference_collection = build_collection(
+    REFERENCE_START, REFERENCE_END_EXCLUSIVE
+)
+flood_collection = build_collection(
+    FLOOD_START, FLOOD_END_EXCLUSIVE
+)
+
+# getInfo() is used exclusively for brief metadata summaries.
+def show_collection_summary(label, collection):
+    count = collection.size().getInfo()
+    print(f'{label}: {count} images')
+
+    if count == 0:
+        return count
+
+    dates = (
+        collection.aggregate_array('system:time_start')
+        .map(lambda t: ee.Date(t).format('YYYY-MM-dd'))
+        .distinct()
+        .sort()
+        .getInfo()
+    )
+    print(f'{label} — daty: {dates}')
+    return count
+
+event_collection = build_collection(FLOOD_START, FLOOD_END_EXCLUSIVE)
+n_reference = show_collection_summary('Reference Period', reference_collection)
+n_flood = show_collection_summary('Flood Period', flood_collection)
+
+if n_reference == 0 or n_flood == 0:
+    raise RuntimeError(
+        'No Sentinel-1 images are available for one of the periods after applying the filters.'
+        'Check the dates, AOI, polarization, orbit, and relative orbit number.'
+    )
+
+# ======================================
+# 4. FILTERING AND TEMPORAL COMPOSITES
+# ======================================
+
+def speckle_filter(image):
+    """
+    A simple 3x3 median filter in dB space.
+
+    It reduces speckle noise, but may smooth out narrow objects,
+    flooding edges, and fine structures.
+    """
+    filtered = image.focal_median(
+        radius=1, kernelType='square', units='pixels'
+    )
+    return filtered.copyProperties(image, image.propertyNames())
+
+reference_filtered = reference_collection.map(speckle_filter)
+flood_filtered = flood_collection.map(speckle_filter)
+
+event = event_collection.map(speckle_filter).median().clip(aoi)
+
+# The temporal median limits the influence of individual frames, but does not replace
+# the consistency of the observation geometry or proper speckle filtering.
+print('Creating Composites ...', flush=True)
+reference = reference_filtered.median().clip(aoi)
+flood = flood_filtered.median().clip(aoi)
+
+# ---------------------------------------------------------------------------
+# dB DIFFERENCE, DEM, THRESHOLD, AND MASK
+# ---------------------------------------------------------------------------
+
+# COPERNICUS/S1_GRD provides VV/VH bands in dB. Subtracting dB is
+# a difference in logarithms: flood - reference < 0 indicates a decrease in backscatter.
+print('Calculating the difference and the mask ...', flush=True)
+difference = flood.subtract(reference).rename(
+    [f'{p}_change_dB' for p in polarizations]
+)
+
+# Use the Copernicus DEM collection and retain its native default projection
+# before calculating terrain slope.
+dem_collection = ee.ImageCollection('COPERNICUS/DEM/GLO30_2024_1')
+dem_projection = dem_collection.first().select('DEM').projection()
+dem = (
+    dem_collection.select('DEM')
+    .mosaic()
+    .setDefaultProjection(dem_projection)
+    .clip(aoi)
+)
+slope = ee.Terrain.slope(dem).rename('slope_degrees')
+slope_mask = slope.lte(MAX_SLOPE_DEGREES)
+
+# Conservative rule: when VV and VH are both selected, both must cross
+# the threshold. With one polarization selected, only that band is used.
+pol_masks = [
+    difference.select(f'{p}_change_dB').lt(CHANGE_THRESHOLD_DB)
+    for p in polarizations
+]
+flood_mask = pol_masks[0]
+for mask in pol_masks[1:]:
+    flood_mask = flood_mask.And(mask)
+
+# Keep the mask as a 0/1 raster for export. Do not selfMask() here:
+# explicit zeros make the GeoTIFF easier to use in downstream scripts.
+
+flood_mask = (
+    flood_mask
+    .And(slope_mask)
+    .rename("potential_flood")
+    .clip(aoi)
+    .unmask(0)
+    .uint8()
+)
+
+if MIN_CONNECTED_PIXELS is not None:
+    # connectedPixelCount is evaluated by Earth Engine. Use a masked copy so
+    # zeros are not treated as candidate pixels.
+    candidate_pixels = flood_mask.selfMask()
+    connected = candidate_pixels.connectedPixelCount(
+        maxSize=256, eightConnected=True
+    )
+    flood_mask = (
+        candidate_pixels.updateMask(connected.gte(MIN_CONNECTED_PIXELS))
+        .unmask(0)
+        .rename("potential_flood")
+        .uint8()
+        .clip(aoi)
+    )
+
+# ============================================================
+# 6. OPTIONAL AREA SUMMARY (RASTER-BASED, NOT POLYGON-BASED)
+# ============================================================
+if CALCULATE_TOTAL_AREA:
+    print("Calculating raster-based candidate area (optional)...", flush=True)
+    area_image = (
+        ee.Image.pixelArea()
+        .rename("area_m2")
+        .updateMask(flood_mask.eq(1))
+    )
+    area_result = area_image.reduceRegion(
+        reducer=ee.Reducer.sum(),
+        geometry=aoi,
+        scale=SCALE_METERS,
+        maxPixels=10**8,
+        tileScale=4,
+    ).get("area_m2").getInfo()
+
+    total_area_ha = (area_result or 0) / 10000
+    print(f"Candidate area: {total_area_ha:.2f} ha", flush=True)
+
+
+# ==========================
+# 7. OPTIONAL VECTORIZATION
+# ==========================
+
+vectors = None
+if EXPORT_VECTOR_POLYGONS:
+    print("Vectorizing the mask. This can be the slowest operation...", flush=True)
+    # Vectorize only candidate pixels; this output is optional. Avoid aggregate_sum
+    # or collection-wide getInfo() on the polygons.
+    vectors = (
+        flood_mask.selfMask()
+        .reduceToVectors(
+            reducer=ee.Reducer.countEvery(),
+            geometry=aoi,
+            scale=SCALE_METERS,
+            geometryType="polygon",
+            eightConnected=True,
+            labelProperty="class",
+            maxPixels=10**8,
+            tileScale=8,
+            bestEffort=True,
+        )
+        .map(
+            lambda feature: feature.set(
+                "area_ha", feature.geometry().area(maxError=1).divide(10000)
+            )
+        )
+    )
+
+
+# ============================
+# 8. OPTIONAL LOCAL HTML MAP
+# ============================
+
+if MAKE_HTML_MAP:
+    print("Preparing interactive HTML map...", flush=True)
+    map_view = geemap.Map()
+    map_view.centerObject(aoi, 12)
+    map_view.addLayer(aoi, {"color": "yellow"}, "Analysis area", False)
+
+    first_pol = polarizations[0]
+    map_view.addLayer(
+        reference.select(first_pol),
+        {"min": -25, "max": 0},
+        f"Reference {first_pol}",
+    )
+    map_view.addLayer(
+        event.select(first_pol),
+        {"min": -25, "max": 0},
+        f"Event period {first_pol}",
+    )
+    map_view.addLayer(
+        difference.select(f"{first_pol}_change_dB"),
+        {"min": -6, "max": 6, "palette": ["red", "white", "blue"]},
+        f"Change {first_pol} (dB)",
+    )
+    map_view.addLayer(
+        flood_mask.selfMask(),
+        {"palette": ["00BFFF"]},
+        "Potential flood candidates",
+    )
+    if vectors is not None:
+        map_view.addLayer(vectors, {"color": "00FFFF"}, "Candidate polygons")
+
+    html_path = Path("potential_flood_map.html").resolve()
+    map_view.to_html(filename=str(html_path), title="Potential flood candidates")
+    print(f"Map saved to: {html_path}", flush=True)
+    try:
+        webbrowser.open(html_path.as_uri())
+    except Exception as exc:
+        print(f"Could not open the browser automatically: {exc}", flush=True)
+
+
+# ===========================
+# 9. EXPORTS TO GOOGLE DRIVE
+# ===========================
+
+def start_export(task, tasks, description):
+    """Start an EE export and retain the task for optional status monitoring."""
+    task.start()
+    tasks.append(task)
+    print(f"Started export: {description}", flush=True)
+
+
+tasks = []
+print("Starting Google Drive exports...", flush=True)
+
+start_export(
+    ee.batch.Export.image.toDrive(
+        image=flood_mask,
+        description="potential_flood_mask",
+        folder=DRIVE_FOLDER,
+        fileNamePrefix="potential_flood_mask",
+        region=aoi,
+        scale=SCALE_METERS,
+        maxPixels=10**8,
+        fileFormat="GeoTIFF",
+    ),
+    tasks,
+    "potential_flood_mask",
+)
+
+if EXPORT_CHANGE_RASTER:
+    start_export(
+        ee.batch.Export.image.toDrive(
+            image=difference,
+            description="sentinel1_change_db",
+            folder=DRIVE_FOLDER,
+            fileNamePrefix="sentinel1_change_db",
+            region=aoi,
+            scale=SCALE_METERS,
+            maxPixels=10**8,
+            fileFormat="GeoTIFF",
+        ),
+        tasks,
+        "sentinel1_change_db",
+    )
+
+if EXPORT_POLARIZATION_COMPOSITES:
+    start_export(
+        ee.batch.Export.image.toDrive(
+            image=reference,
+            description="sentinel1_reference_composite",
+            folder=DRIVE_FOLDER,
+            fileNamePrefix="sentinel1_reference_composite",
+            region=aoi,
+            scale=SCALE_METERS,
+            maxPixels=10**8,
+            fileFormat="GeoTIFF",
+        ),
+        tasks,
+        "sentinel1_reference_composite",
+    )
+    start_export(
+        ee.batch.Export.image.toDrive(
+            image=event,
+            description="sentinel1_event_composite",
+            folder=DRIVE_FOLDER,
+            fileNamePrefix="sentinel1_event_composite",
+            region=aoi,
+            scale=SCALE_METERS,
+            maxPixels=10**8,
+            fileFormat="GeoTIFF",
+        ),
+        tasks,
+        "sentinel1_event_composite",
+    )
+
+if vectors is not None:
+    start_export(
+        ee.batch.Export.table.toDrive(
+            collection=vectors,
+            description="potential_flood_polygons",
+            folder=DRIVE_FOLDER,
+            fileNamePrefix="potential_flood_polygons",
+            fileFormat="GeoJSON",
+            selectors=["class", "area_ha", ".geo"],
+        ),
+        tasks,
+        "potential_flood_polygons",
+    )
+
+
+# =========================
+# 10. MONITOR EXPORT TASKS
+# =========================
+
+if POLL_TASKS:
+    terminal_states = {"COMPLETED", "FAILED", "CANCELLED"}
+    deadline = time.monotonic() + MAX_POLL_MINUTES * 60
+
+    while True:
+        statuses = [task.status() for task in tasks]
+        for status in statuses:
+            print(
+                f"{status.get('description')}: {status.get('state')}"
+                + (
+                    f" — {status.get('error_message')}"
+                    if status.get("error_message")
+                    else ""
+                ),
+                flush=True,
+            )
+
+        if all(status.get("state") in terminal_states for status in statuses):
+            break
+        if time.monotonic() >= deadline:
+            print(
+                "Stopped local monitoring after the configured timeout. "
+                "Earth Engine tasks may still be running; check the Tasks tab "
+                "in the Earth Engine Code Editor or task status in Python.",
+                flush=True,
+            )
+            break
+        time.sleep(POLL_INTERVAL_SECONDS)
+
+print("Script finished. Check Google Drive and Earth Engine task status.", flush=True)
