@@ -39,7 +39,7 @@ from urllib3.util.retry import Retry
 # ==================
 
 # (min_lon, min_lat, max_lon, max_lat)
-BBOX = (16.64, 50.41, 16.66, 50.44) # <- fragment of south Poland
+BBOX = (16.64, 50.41, 16.66, 50.44) # <- small area in Kłodzko.
 
 BEFORE_START = "2024-05-01"
 BEFORE_END = "2024-05-31"
