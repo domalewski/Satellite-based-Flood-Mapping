@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Obliczanie MNDWI dla pobranych pasm Sentinel-2 L2A w projekcie satellite.
+"""Calculating MNDWI for downloaded Sentinel-2 L2A bands in the “satellite” project.
 
-Domyślne wejście: results_sentinel2/bands/
-Domyślne metadane: results_sentinel2/sentinel2_metadata.csv/json
-Domyślne wyniki: results_sentinel2/mndwi/
+Default input: results_sentinel2/bands/
+Default metadata: results_sentinel2/sentinel2_metadata.csv/json
+Default results: results_sentinel2/mndwi/
 """
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ def load_metadata(path: Path | None) -> dict[tuple[str, str], dict[str, Any]]:
                 result[(period, item_id)] = row
         return result
     except Exception as exc:
-        LOG.warning("Nie udało się odczytać metadanych %s: %s", path, exc)
+        LOG.warning("The metadata could not be read %s: %s", path, exc)
         return {}
 
 
@@ -90,13 +90,13 @@ def collect_pairs(input_dir: Path) -> tuple[dict[tuple[str, str], dict[str, Path
         parsed = parse_band_filename(p)
         if not parsed:
             if re.search(r"_B(?:03|11)(?:\.|$)", p.name, re.IGNORECASE):
-                problems.append(f"Nie można bezpiecznie odczytać nazwy pasma: {p.name}")
+                problems.append(f"The band name cannot be read: {p.name}")
             continue
         period, scene, band = parsed
         key = (period, scene)
         pairs.setdefault(key, {})
         if band in pairs[key]:
-            problems.append(f"Duplikat pasma {band} dla {period}/{scene}: {pairs[key][band].name}, {p.name}")
+            problems.append(f"Duplicate of the {band} for {period}/{scene}: {pairs[key][band].name}, {p.name}")
         else:
             pairs[key][band] = p
     return pairs, problems
@@ -116,7 +116,7 @@ def read_reflectance(src: rasterio.io.DatasetReader, band_name: str,
     # If no explicit scale is encoded in the raster, use the common 1/10000 scale.
     if scale_override is None and (not scales or scales[0] == 1.0) and not src.tags().get("SCALE"):
         scale = 0.0001
-        LOG.info("%s: brak skali w rasterze; przyjmuję standardowe DN/10000. Zweryfikuj z metadanymi produktu.", band_name)
+        LOG.info("%s: No scale specified in the raster; I'm assuming the standard DN/10000. Verify this against the product metadata..", band_name)
     values = values * float(scale) + float(offset)
     valid &= np.isfinite(values)
     # Negative reflectance can occur with processing offsets; do not silently clip it.
@@ -156,7 +156,7 @@ def write_raster(path: Path, array: np.ndarray, profile: dict, dtype: str,
                  nodata: float | int, description: str, tags: dict[str, str], overwrite: bool):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and not overwrite:
-        raise FileExistsError(f"Wynik już istnieje (bez nadpisywania): {path}. Użyj --overwrite.")
+        raise FileExistsError(f"The result already exists (without overwriting): {path}. Use --overwrite.")
     out_profile = profile.copy()
     out_profile.update(driver="GTiff", count=1, dtype=dtype, nodata=nodata,
                        compress="deflate", tiled=True, BIGTIFF="IF_SAFER")
@@ -203,32 +203,32 @@ def process_scene(period: str, scene: str, b03_path: Path, b11_path: Path,
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Oblicza MNDWI z lokalnych pasm Sentinel-2 L2A B03/B11.")
+    parser = argparse.ArgumentParser(description="MNDWI images from local bands Sentinel-2 L2A B03/B11.")
     parser.add_argument("--input-dir", type=Path, default=Path("results_sentinel2/bands"))
     parser.add_argument("--output-dir", type=Path, default=Path("results_sentinel2/mndwi"))
-    parser.add_argument("--metadata", type=Path, default=None, help="CSV/JSON z search_scenes.py; autodetekcja, jeśli pominięto.")
-    parser.add_argument("--threshold", type=float, default=0.0, help="Próg początkowy MNDWI; domyślnie 0.")
-    parser.add_argument("--scale", type=float, default=None, help="Wymuś wspólny mnożnik odbicia, np. 0.0001.")
-    parser.add_argument("--offset", type=float, default=None, help="Wymuś wspólny offset odbicia, np. 0.")
-    parser.add_argument("--overwrite", action="store_true", help="Zezwól na nadpisanie istniejących wyników.")
+    parser.add_argument("--metadata", type=Path, default=None, help="CSV/JSON z search_scenes.py; auto-detection, if omitted.")
+    parser.add_argument("--threshold", type=float, default=0.0, help="MNDWI initial threshold; default 0.")
+    parser.add_argument("--scale", type=float, default=None, help="Force a common reflection multiplier, e.g., 0.0001.")
+    parser.add_argument("--offset", type=float, default=None, help="Force a common reflection offset, e.g., 0.")
+    parser.add_argument("--overwrite", action="store_true", help="Allow existing results to be overwritten.")
     parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
     args = parser.parse_args()
     logging.basicConfig(level=getattr(logging, args.log_level), format="%(levelname)s: %(message)s")
     if not math.isfinite(args.threshold):
-        parser.error("--threshold musi być skończoną liczbą.")
+        parser.error("--threshold must be a finite number.")
     if args.scale is not None and not math.isfinite(args.scale):
-        parser.error("--scale musi być skończoną liczbą.")
+        parser.error("--scale must be a finite number.")
     if args.offset is not None and not math.isfinite(args.offset):
-        parser.error("--offset musi być skończoną liczbą.")
+        parser.error("--offset must be a finite number.")
     if not args.input_dir.is_dir():
-        LOG.error("Nie istnieje katalog wejściowy: %s", args.input_dir)
+        LOG.error("The input directory does not exist: %s", args.input_dir)
         return 2
     metadata_path = find_metadata_file(args.input_dir, args.metadata)
     meta = load_metadata(metadata_path)
     if metadata_path:
         LOG.info("Metadane: %s (%d rekordów)", metadata_path, len(meta))
     else:
-        LOG.warning("Nie znaleziono CSV/JSON metadanych; identyfikator i okres pochodzą z nazwy pliku.")
+        LOG.warning("No CSV/JSON metadata found; the ID and time period are derived from the file name.")
 
     pairs, problems = collect_pairs(args.input_dir)
     for problem in problems:
@@ -237,8 +237,8 @@ def main() -> int:
     skipped = 0
     for (period, scene), bands in sorted(pairs.items()):
         if "B03" not in bands or "B11" not in bands:
-            LOG.warning("Pominięto %s/%s — brak pary B03+B11 (znaleziono: %s).",
-                        period, scene, ", ".join(sorted(bands)) or "brak")
+            LOG.warning("%s/%s was skipped — pair B03+B11 missing (found: %s).",
+                        period, scene, ", ".join(sorted(bands)) or "None")
             skipped += 1
             continue
         # Downloader sanitizes item.id for filenames. Metadata id may contain chars replaced by underscores.
@@ -247,21 +247,21 @@ def main() -> int:
             result = process_scene(period, scene, bands["B03"], bands["B11"], args.output_dir,
                                    args.threshold, args.scale, args.offset, args.overwrite, row)
             results.append(result)
-            LOG.info("Gotowe %s/%s: %s", period, scene, result["mndwi"])
+            LOG.info("Done %s/%s: %s", period, scene, result["mndwi"])
         except Exception as exc:
-            LOG.exception("Pominięto scenę %s/%s: %s", period, scene, exc)
+            LOG.exception("A scene was omitted %s/%s: %s", period, scene, exc)
             skipped += 1
 
     report_path = args.output_dir / "mndwi_summary.json"
     if results:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         if report_path.exists() and not args.overwrite:
-            LOG.error("Raport już istnieje: %s. Użyj --overwrite albo zmień --output-dir.", report_path)
+            LOG.error("The report already exists: %s. Use --overwrite or change it --output-dir.", report_path)
             return 2
-        report = {"threshold": args.threshold, "note": "MNDWI > threshold oznacza potencjalną wodę, nie potwierdzenie powodzi.",
+        report = {"threshold": args.threshold, "note": "MNDWI > threshold indicates potential flooding, not a confirmation of flooding.",
                   "processed_count": len(results), "skipped_count": skipped, "results": results}
         report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-    LOG.info("Podsumowanie: przetworzono %d scen; pominięto/błędy %d.", len(results), skipped)
+    LOG.info("Summary: %d scenes processed; skipped/errors %d.", len(results), skipped)
     if results:
         LOG.info("Raport: %s", report_path)
     return 0 if results else 1
