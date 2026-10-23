@@ -5,30 +5,39 @@ from rasterio.features import rasterize
 from rasterio.transform import from_origin
 from pyrosm import OSM
 
-# 1. Ścieżki i konfiguracja obszaru
+
+# 1. Paths and Area Configuration
+
 pbf_path = "dolnoslaskie-261020.osm.pbf"
 geojson_path = "potential_flood_polygons.geojson"
 bbox = [16.64, 50.41, 16.66, 50.44]
 
-# 2. Wczytanie poligonu zalewowego
+
+# 2. Loading the floodplain
+
 flood_gdf = gpd.read_file(geojson_path)
 if flood_gdf.crs is None:
     flood_gdf = flood_gdf.set_crs(epsg=4326)
 elif flood_gdf.crs.to_epsg() != 4326:
     flood_gdf = flood_gdf.to_crs(epsg=4326)
 
-# 3. Odczyt danych z pliku PBF
+
+# 3. Reading Data from a PBF File
+
 osm = OSM(pbf_path, bounding_box=bbox)
 roads_gdf = osm.get_network(network_type="all")
 buildings_gdf = osm.get_buildings()
 
-# 4. Przeliczenie do metrycznego CRS (UTM)
+
+# 4. Conversion to the Metric CRS (UTM)
+
 target_crs = flood_gdf.estimate_utm_crs()
 flood_proj = flood_gdf.to_crs(target_crs)
 buildings_proj = buildings_gdf.to_crs(target_crs)
 roads_proj = roads_gdf.to_crs(target_crs)
 
-# 5. Analizy przestrzenne
+# 5. Spatial Analyses
+
 flooded_buildings = gpd.sjoin(
     buildings_proj, flood_proj, how="inner", predicate="intersects"
 ).drop_duplicates(subset=["id"] if "id" in buildings_proj.columns else None)
@@ -36,15 +45,15 @@ flooded_buildings = gpd.sjoin(
 flooded_roads = gpd.overlay(roads_proj, flood_proj, how="intersection")
 
 # ==============================================================================
-# CZĘŚĆ A: EKSPORT DO GEOJSON (Wektor)
+# PART A: EXPORT TO GEOJSON (Vector)
 # ==============================================================================
-print("Eksportowanie do GeoJSON...")
+print("Exporting to GeoJSON...")
 
 # GeoJSON standardowo wymaga EPSG:4326
 flooded_buildings_wgs84 = flooded_buildings.to_crs(epsg=4326)
 flooded_roads_wgs84 = flooded_roads.to_crs(epsg=4326)
 
-# Czyszczenie kolumn z typami złożonymi (listy/słowniki z OSM), które mogą blokować eksport
+# Cleaning up columns with composite types (lists/dictionaries from OSM) that may block the export
 for gdf in [flooded_buildings_wgs84, flooded_roads_wgs84]:
     for col in gdf.columns:
         if gdf[col].dtype == object and col != "geometry":
@@ -52,16 +61,16 @@ for gdf in [flooded_buildings_wgs84, flooded_roads_wgs84]:
 
 flooded_buildings_wgs84.to_file("flooded_buildings.geojson", driver="GeoJSON")
 flooded_roads_wgs84.to_file("flooded_roads.geojson", driver="GeoJSON")
-print("-> Zapisano pliki: flooded_buildings.geojson, flooded_roads.geojson")
+print("-> Files saved: flooded_buildings.geojson, flooded_roads.geojson")
 
 # ==============================================================================
-# CZĘŚĆ B: RASTERYZACJA I EKSPORT DO GEOTIFF (Raster)
+# PART B: RASTRIZATION AND EXPORT TO GEOTIFF (Raster)
 # ==============================================================================
-print("Generowanie rastrów GeoTIFF...")
+print("Generating GeoTIFF rasters...")
 
-pixel_size = 2.0  # Rozmiar piksela: 2.0 metry (można zmienić np. na 1.0 m)
+pixel_size = 2.0  
 
-# Wyznaczanie wspólnych granic rastra na podstawie zasięgu zalanego obszaru (UTM)
+# Determining the common boundaries of a grid based on the extent of the flooded area (UTM)
 minx, miny, maxx, maxy = flood_proj.total_bounds
 width = int(np.ceil((maxx - minx) / pixel_size))
 height = int(np.ceil((maxy - miny) / pixel_size))
@@ -69,8 +78,8 @@ transform = from_origin(minx, maxy, pixel_size, pixel_size)
 
 
 def save_as_geotiff(geometries, output_filename, raster_val=1):
-    """Rasteryzuje podane geometrie i zapisuje jako 8-bitowy GeoTIFF."""
-    # Przygotowanie par (geometria, wartość piksela)
+    """Rasterizes the specified geometries and saves them as an 8-bit GeoTIFF."""
+    # Preparation of pairs (geometry, pixel value)
     geom_value_pairs = [(geom, raster_val) for geom in geometries if not geom.is_empty]
 
     if not geom_value_pairs:
@@ -82,10 +91,10 @@ def save_as_geotiff(geometries, output_filename, raster_val=1):
             transform=transform,
             fill=0,
             dtype=np.uint8,
-            all_touched=True,  # Ważne dla cienkich linii dróg, aby nie znikały
+            all_touched=True, 
         )
 
-    # Zapis pliku TIFF
+    # Saving a TIFF File
     with rasterio.open(
         output_filename,
         "w",
@@ -97,20 +106,20 @@ def save_as_geotiff(geometries, output_filename, raster_val=1):
         crs=target_crs,
         transform=transform,
         nodata=0,
-        compress="lzw",  # Kompresja bezstratna
+        compress="lzw", 
     ) as dst:
         dst.write(raster, 1)
 
 
-# 1. Zapis zalanych budynków (wartość piksela = 1)
+# 1. Record of flooded buildings (pixel value = 1)
 save_as_geotiff(
     flooded_buildings["geometry"], "flooded_buildings.tif", raster_val=1
 )
 
-# 2. Zapis zalanych dróg (wartość piksela = 2)
+# 2. Record of flooded roads (pixel value = 2)
 save_as_geotiff(flooded_roads["geometry"], "flooded_roads.tif", raster_val=2)
 
-# 3. Zapis łącznej maski zagrożenia (0 = sucho, 1 = zalany budynek, 2 = zalana droga, 3 = poligon wody)
+# 3. Record of the combined hazard mask (0 = dry, 1 = flooded building, 2 = flooded road, 3 = body of water)
 impact_shapes = [
     (geom, 3) for geom in flood_proj["geometry"] if not geom.is_empty
 ] + [
@@ -143,7 +152,7 @@ with rasterio.open(
 ) as dst:
     dst.write(combined_raster, 1)
 
-print("-> Zapisano pliki GeoTIFF:")
-print("   - flooded_buildings.tif (budynki)")
-print("   - flooded_roads.tif (drogi)")
-print("   - flood_impact_combined.tif (pełna mapa tematyczna: woda, drogi, budynki)")
+print("-> GeoTIFF files were saved:")
+print("   - flooded_buildings.tif (buildings)")
+print("   - flooded_roads.tif (roads)")
+print("   - flood_impact_combined.tif (Complete thematic map: water, roads, buildings)")
